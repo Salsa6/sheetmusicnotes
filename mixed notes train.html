@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Music Note Trainer</title>
+  <style>
+    body { 
+      margin: 0; 
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+      display: flex; 
+      flex-direction: column; 
+      align-items: center; 
+      background: linear-gradient(to bottom, #2c3e50, #1d2a38); 
+      color: #f0f4f8;
+      min-height: 100vh; 
+      padding: 20px 0; 
+      box-sizing: border-box;
+    }
+    #controls { margin-bottom: 20px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; align-items: center; max-width: 90%; }
+    select, button { 
+      padding: 8px 12px; 
+      border: 1px solid #6a7f94; 
+      border-radius: 4px; 
+      font-size: 16px; 
+      transition: all .2s; 
+      cursor: pointer;
+      background-color: #4f5b66;
+      color: #f0f4f8;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.4); 
+    }
+    button:disabled { cursor: not-allowed; opacity: 0.6; }
+    button:hover:not(:disabled), select:hover { 
+      transform: translateY(-2px); 
+      background-color: #6a7f94; 
+      border-color: #8fa6bd;
+      box-shadow: 0 4px 8px rgba(0,0,0,0.5);
+    }
+    #action-btn {
+      min-width: 145px; 
+      text-align: center; 
+    }
+
+    #staff-container { position: relative; width: 400px; transition: height 0.3s ease-in-out; }
+    canvas { 
+      background: #282c34; 
+      border-radius: 8px; 
+      display: block; 
+      border: 1px solid #4f5b66; 
+      box-shadow: 0 4px 8px rgba(0,0,0,0.3);
+    }
+    #answer { 
+      margin-top: 10px; 
+      font-size: 24px; 
+      font-weight: bold; 
+      min-height: 30px; 
+      color: #61dafb; 
+    }
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <label>Clef:
+      <select id="clef-select">
+        <option value="treble">Treble</option>
+        <option value="bass">Bass</option>
+        <!-- NEW: Added mixed mode option -->
+        <option value="mixed">Mixed (Challenge)</option>
+      </select>
+    </label>
+    <label>Low Note:
+      <select id="low-select"></select>
+    </label>
+    <label>High Note:
+      <select id="high-select"></select>
+    </label>
+    <button id="start-btn">Start Game</button>
+    <button id="action-btn" disabled>Reveal Answer</button>
+  </div>
+  <div id="staff-container">
+    <canvas id="staff-canvas" width="400" height="200"></canvas>
+  </div>
+  <div id="answer"></div>
+  <script>
+    // Constants
+    const staffContainer = document.getElementById('staff-container');
+    const staff = document.getElementById('staff-canvas');
+    const ctx = staff.getContext('2d');
+    const lineSpacing = 15;
+    const noteWidth = 20, noteHeight = 15;
+    const midiA4 = 69;
+    const gainValue = 0.3;
+    const VERTICAL_PADDING = 40; 
+    const drawingColor = '#d1d9e1';
+
+    // State variables
+    let audioCtx = new(window.AudioContext || window.webkitAudioContext)();
+    let currentOscillator = null;
+    let staffTopY = 0;
+    let currentNote;
+    let isAnswerRevealed = false; 
+    let currentClefForNote; // NEW: To store the clef for the current note in mixed mode
+
+    // UI Elements
+    const clefSelect = document.getElementById('clef-select');
+    const lowSelect = document.getElementById('low-select');
+    const highSelect = document.getElementById('high-select');
+    const startBtn = document.getElementById('start-btn');
+    const actionBtn = document.getElementById('action-btn');
+    const answerDiv = document.getElementById('answer');
+    // NEW: Get labels to hide/show them
+    const lowLabel = lowSelect.parentElement;
+    const highLabel = highSelect.parentElement;
+    
+
+    const chromatic = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+    const allNotes = [];
+    for (let octave = 0; octave <= 8; octave++) {
+      chromatic.forEach(n => {
+        const noteName = n + octave;
+        if (noteName === 'C8') { allNotes.push(noteName); } 
+        else if (octave < 8) { allNotes.push(noteName); }
+      });
+    }
+    const naturalNotes = allNotes.filter(n => !n.includes('#'));
+    
+    function generateClefPositions(referenceNote, referencePosition, notes) {
+        const positions = {};
+        const refIndex = notes.indexOf(referenceNote);
+        notes.forEach((note, index) => {
+            positions[note] = referencePosition + (index - refIndex);
+        });
+        return positions;
+    }
+    
+    const clefMap = {
+      treble: { clefSymbol: '𝄞', clefLine: 2, positions: generateClefPositions('G4', 2, naturalNotes) },
+      bass: { clefSymbol: '𝄢', clefLine: 4, positions: generateClefPositions('F3', 6, naturalNotes) }
+    };
+
+    naturalNotes.forEach(n => {
+      lowSelect.add(new Option(n, n));
+      highSelect.add(new Option(n, n));
+    });
+
+    function getNoteYPosition(posIndex) {
+        return staffTopY + (8 - posIndex) * (lineSpacing / 2);
+    }
+    
+    // MODIFIED: To handle all modes including 'mixed' for canvas sizing
+    function setupFixedMaxCanvas() {
+        const mode = clefSelect.value;
+        let highNotePosIndex, lowNotePosIndex;
+
+        if (mode === 'mixed') {
+            // Use the absolute highest and lowest notes possible across both clefs
+            highNotePosIndex = clefMap.treble.positions['C8'];
+            lowNotePosIndex = clefMap.bass.positions['A0'];
+        } else {
+            // Use the full range of a specific clef
+            const clef = clefMap[mode];
+            highNotePosIndex = clef.positions[naturalNotes[naturalNotes.length - 1]];
+            lowNotePosIndex = clef.positions[naturalNotes[0]];
+        }
+        
+        // Calculate staff position and canvas height to fit everything
+        staffTopY = VERTICAL_PADDING - (8 - highNotePosIndex) * (lineSpacing / 2);
+        const lowNoteY = getNoteYPosition(lowNotePosIndex);
+        const newHeight = lowNoteY + VERTICAL_PADDING;
+
+        staff.height = newHeight;
+        staffContainer.style.height = newHeight + 'px';
+    }
+
+
+    // MODIFIED: To use the clef for the current note, not the dropdown value
+    function drawStaff() {
+      ctx.clearRect(0, 0, staff.width, staff.height);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = drawingColor;
+      for (let i = 0; i < 5; i++) {
+        const y = staffTopY + i * lineSpacing;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(staff.width, y); ctx.stroke();
+      }
+      // Use the actual clef for the current note
+      const clef = clefMap[currentClefForNote]; 
+      if (!clef) return; // Don't draw if clef isn't set yet
+
+      ctx.font = '60px serif';
+      ctx.fillStyle = drawingColor;
+      const yClef = staffTopY + (clef.clefLine - 1) * lineSpacing + 18;
+      ctx.fillText(clef.clefSymbol, 10, yClef);
+    }
+
+    // MODIFIED: To use the clef for the current note
+    function drawNote(note) {
+      const clef = clefMap[currentClefForNote]; // Use the actual clef for the current note
+      const posIndex = clef.positions[note];
+      if (posIndex === undefined) return;
+      const y = getNoteYPosition(posIndex);
+      const x = 200;
+      ctx.save();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = drawingColor;
+      const ledgerWidth = noteWidth + 10;
+      if (posIndex > 8) {
+          for (let i = 10; i <= posIndex; i += 2) {
+              const lineY = getNoteYPosition(i);
+              ctx.beginPath(); ctx.moveTo(x - ledgerWidth / 2, lineY); ctx.lineTo(x + ledgerWidth / 2, lineY); ctx.stroke();
+          }
+      }
+      if (posIndex < 0) {
+          for (let i = -2; i >= posIndex; i -= 2) {
+              const lineY = getNoteYPosition(i);
+              ctx.beginPath(); ctx.moveTo(x - ledgerWidth / 2, lineY); ctx.lineTo(x + ledgerWidth / 2, lineY); ctx.stroke();
+          }
+      }
+      ctx.restore();
+      ctx.save();
+      ctx.fillStyle = drawingColor;
+      ctx.translate(x, y);
+      ctx.rotate(-20 * Math.PI / 180);
+      ctx.beginPath(); ctx.ellipse(0, 0, noteWidth / 2, noteHeight / 2, 0, 0, 2 * Math.PI); ctx.fill();
+      ctx.restore();
+    }
+
+    // REPLACED: This function now handles all game modes
+    function getNewNoteAndClef() {
+      const mode = clefSelect.value;
+      let candidates;
+
+      if (mode === 'mixed') {
+        // 50% chance for treble, 50% for bass
+        if (Math.random() < 0.5) {
+          currentClefForNote = 'treble';
+          const lowIndex = naturalNotes.indexOf('G2');
+          const highIndex = naturalNotes.indexOf('C8');
+          candidates = naturalNotes.slice(lowIndex, highIndex + 1);
+        } else {
+          currentClefForNote = 'bass';
+          const lowIndex = naturalNotes.indexOf('A0');
+          const highIndex = naturalNotes.indexOf('F5');
+          candidates = naturalNotes.slice(lowIndex, highIndex + 1);
+        }
+      } else {
+        currentClefForNote = mode;
+        const lowIndex = naturalNotes.indexOf(lowSelect.value);
+        const highIndex = naturalNotes.indexOf(highSelect.value);
+        if (lowIndex > highIndex) {
+          alert('Low note must be less than or equal to high note.');
+          return null;
+        }
+        candidates = naturalNotes.slice(lowIndex, highIndex + 1);
+      }
+      return candidates[Math.floor(Math.random() * candidates.length)];
+    }
+    
+    function stopSound() {
+        if (currentOscillator) {
+            currentOscillator.stop(); currentOscillator.disconnect(); currentOscillator = null;
+        }
+    }
+
+    function playNoteFreq(freq) {
+      stopSound(); 
+      const osc = audioCtx.createOscillator();
+      const gainNode = audioCtx.createGain();
+      osc.connect(gainNode); gainNode.connect(audioCtx.destination);
+      osc.type = 'sine'; osc.frequency.value = freq;
+      gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+      gainNode.gain.linearRampToValueAtTime(gainValue, audioCtx.currentTime + 0.02);
+      gainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 1.5);
+      osc.start(); currentOscillator = osc;
+      osc.stop(audioCtx.currentTime + 1.6); 
+    }
+
+    function noteToMidi(n) { const [pitch, oct] = n.match(/([A-G]#?)(\d)/).slice(1); const base = { 'C': 0, 'C#': 1, 'D': 2, 'D#': 3, 'E': 4, 'F': 5, 'F#': 6, 'G': 7, 'G#': 8, 'A': 9, 'A#': 10, 'B': 11 }; return 12 * (parseInt(oct) + 1) + base[pitch]; }
+
+    // NEW: Hides/shows range selectors based on mode
+    function updateControlVisibility() {
+        const isMixedMode = clefSelect.value === 'mixed';
+        lowLabel.style.display = isMixedMode ? 'none' : '';
+        highLabel.style.display = isMixedMode ? 'none' : '';
+    }
+
+    // MODIFIED: to handle visibility updates
+    function resetGame() {
+      stopSound();
+      updateControlVisibility();
+      currentClefForNote = clefSelect.value === 'mixed' ? 'treble' : clefSelect.value; // Set a default for initial drawing
+      setupFixedMaxCanvas();
+      ctx.clearRect(0, 0, staff.width, staff.height); // Clear canvas
+      answerDiv.textContent = '';
+      startBtn.disabled = false;
+      actionBtn.disabled = true; 
+    }
+    
+    function startNewRound() {
+        stopSound();
+        answerDiv.textContent = '';
+        currentNote = getNewNoteAndClef();
+        if (currentNote) {
+            drawStaff();
+            drawNote(currentNote);
+            actionBtn.textContent = 'Reveal Answer';
+            isAnswerRevealed = false;
+        } else {
+            resetGame(); // Reset if note generation fails (e.g., bad range)
+        }
+    }
+
+    startBtn.onclick = () => {
+      startNewRound();
+      startBtn.disabled = true;
+      actionBtn.disabled = false;
+    };
+
+    actionBtn.onclick = () => {
+        if (isAnswerRevealed) {
+            // "Next Note" logic
+            startNewRound();
+        } else {
+            // "Reveal Answer" logic
+            answerDiv.textContent = currentNote;
+            const midi = noteToMidi(currentNote);
+            const freq = 440 * Math.pow(2, (midi - midiA4) / 12);
+            playNoteFreq(freq);
+            actionBtn.textContent = 'Next Note';
+            isAnswerRevealed = true;
+        }
+    };
+
+    function setSensibleDefaults() {
+        if (clefSelect.value === 'treble') {
+            lowSelect.value = 'A3';
+            highSelect.value = 'C6';
+        } else if (clefSelect.value === 'bass') {
+            lowSelect.value = 'C2';
+            highSelect.value = 'E4';
+        }
+        // No defaults needed for 'mixed' mode
+    }
+
+    clefSelect.addEventListener('change', () => {
+        setSensibleDefaults();
+        resetGame();
+    });
+
+    window.addEventListener('keydown', (event) => {
+        if (event.key === ' ') {
+            event.preventDefault();
+            if (!actionBtn.disabled) {
+                actionBtn.click();
+            } else if (!startBtn.disabled) {
+                startBtn.click();
+            }
+        }
+    });
+
+    // Initial setup
+    setSensibleDefaults();
+    resetGame();
+  </script>
+</body>
+</html>
